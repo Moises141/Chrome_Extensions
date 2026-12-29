@@ -1,87 +1,63 @@
 import { pipeline, env } from "./transformers.min.js";
 
-// Optimization for extension environments and Brave consistency
-env.allowLocalModels = false;  // Force remote Hub to avoid local search fails
-env.allowRemoteModels = true;
-env.useBrowserCache = true;    // Use IndexedDB for model caching (works in MV3)
-env.backends.onnx.wasm.numThreads = 1; // Stability on low-resource or restricted contexts
+env.allowLocalModels = false;
+env.useBrowserCache = true; // model files are kept in the Cache API
+env.backends.onnx.wasm.numThreads = 1;
+env.backends.onnx.wasm.wasmPaths = chrome.runtime.getURL("wasm/"); // bundled, no CDN
+env.backends.onnx.logSeverityLevel = 3;
 
-// Suppress noisy ONNX Runtime warnings (Removing initializer... etc)
-env.backends.onnx.logSeverityLevel = 3; // 0:Verbose, 1:Info, 2:Warning, 3:Error
+const DEFAULT_MODEL = "Xenova/whisper-base.en";
 
-let transcriber = null;
-let currentModelName = "";
+let current = null; // { name, promise }
+let queue = Promise.resolve(); // one job at a time: never dispose a model mid-transcription
 
-chrome.runtime.onMessage.addListener(async (msg) => {
-  if (msg.target !== "offscreen") return;
-  
-  const { id, type, payload } = msg;
-  console.log(`Offscreen: Received [${type}]`);
-  
-  const reply = (t, p) => chrome.runtime.sendMessage({ target: "background", id, type: t, payload: p });
+async function getTranscriber(name, reply) {
+  if (current?.name !== name) {
+    const previous = current;
+    current = null;
+    if (previous) await (await previous.promise).dispose().catch(() => {});
 
-  if (type === "LOAD_MODEL") {
-    const requestedModel = payload?.modelName || "Xenova/whisper-base.en";
-    
-    if (transcriber && currentModelName === requestedModel) { 
-      reply("MODEL_LOADED"); 
-      return; 
-    }
-    
-    try {
-      console.log(`Offscreen: Loading model [${requestedModel}]...`);
-      reply("MODEL_LOADING_START");
-      
-      // Clear old model if switching
-      transcriber = null;
-      currentModelName = requestedModel;
-
-      let lastProgressTime = 0;
-      transcriber = await pipeline("automatic-speech-recognition", requestedModel, {
-        dtype: "q8",
-        progress_callback: (prog) => {
-          const now = Date.now();
-          if (now - lastProgressTime > 100 || prog.status === 'done') {
-            reply("MODEL_PROGRESS", prog);
-            lastProgressTime = now;
-          }
+    reply("MODEL_LOADING_START");
+    let last = 0;
+    const promise = pipeline("automatic-speech-recognition", name, {
+      quantized: true,
+      progress_callback: (prog) => {
+        const now = Date.now();
+        if (prog.status === "progress" && now - last > 100) {
+          reply("MODEL_PROGRESS", prog);
+          last = now;
         }
-      });
-      console.log("Offscreen: Pipeline ready.");
-      reply("MODEL_LOADED");
-    } catch (e) {
-      console.error("Offscreen: Model load error:", e);
-      reply("ERROR", { message: e.message });
-    }
+      },
+    });
+    current = { name, promise };
+    promise.catch(() => { current = null; }); // allow a retry
   }
-  
-  if (type === "TRANSCRIBE") {
-    try {
-      console.log("Offscreen: Transcription starting...");
-      reply("TRANSCRIBE_START");
-      
-      let audio = payload.audioData;
-      if (!(audio instanceof Float32Array)) {
-          // Flatten if it's a plain search component from messaging
-          audio = Float32Array.from(Object.values(audio));
-      }
+  return current.promise;
+}
 
-      const start = performance.now();
-      const result = await transcriber(audio, {
-        sampling_rate: 16000,
-        chunk_length_s: 30,
-        stride_length_s: 5,
-        language: "english",
-        task: "transcribe",
-        return_timestamps: false,
-      });
-      const duration = (performance.now() - start).toFixed(1);
-      console.log(`Offscreen: Transcription finished in ${duration}ms`);
-      
-      reply("TRANSCRIBE_DONE", { text: result.text?.trim() ?? "" });
-    } catch (e) {
-      console.error("Offscreen: Transcription error:", e);
-      reply("ERROR", { message: e.message });
-    }
+// Audio arrives as base64 16-bit PCM (runtime messages are JSON-only).
+function decodeAudio(base64) {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  return Float32Array.from(new Int16Array(bytes.buffer), (v) => v / 32768);
+}
+
+async function handle({ id, client, type, payload }) {
+  const reply = (t, p) => chrome.runtime.sendMessage({ target: "background", id, client, type: t, payload: p });
+  try {
+    const transcriber = await getTranscriber(payload?.modelName || DEFAULT_MODEL, reply);
+    if (type === "LOAD_MODEL") return reply("MODEL_LOADED");
+
+    reply("TRANSCRIBE_START");
+    // No language/task options: the offered models are all English-only.
+    const result = await transcriber(decodeAudio(payload.audio), { chunk_length_s: 30, stride_length_s: 5 });
+    reply("TRANSCRIBE_DONE", { text: result.text?.trim() ?? "" });
+  } catch (e) {
+    console.error("Offscreen:", e);
+    reply("ERROR", { message: e.message });
   }
+}
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.target !== "offscreen") return;
+  queue = queue.then(() => handle(msg));
 });
