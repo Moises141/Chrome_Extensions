@@ -14,6 +14,7 @@
     LOADING_MODEL: "loading_model",
     READY: "ready",
     RECORDING: "recording",
+    STARTING: "starting",
     PROCESSING: "processing",
     ERROR: "error",
   };
@@ -21,7 +22,6 @@
   let state = State.IDLE;
   let mediaRecorder = null;
   let audioChunks = [];
-  let audioContext = null;
   let stream = null;
   let modelLoadProgress = 0;
   let lastError = "";
@@ -34,6 +34,14 @@
   let isPinned = false;
   let msgIdCounter = 0;
   let pendingCallbacks = {};
+  let loadPromise = null;
+  let session = 0; // bumped to abandon an in-progress recording
+  let history = [];
+  let uiPromise = null;
+  let toastTimeout = null;
+  let pingInterval = null;
+  let maxLengthTimeout = null;
+  let hasBeenDragged = false;
   let lastFocusedElement = null;
   let timerInterval = null;
   let recordingStartTime = 0;
@@ -49,27 +57,41 @@
     if (res.modelName !== undefined) Config.modelName = res.modelName;
   }
 
+  const TEXT_INPUT_TYPES = ["text", "search", "url", "tel", "email", "number"];
+
+  function isEditable(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    if (el.tagName === "TEXTAREA") return true;
+    if (el.tagName === "INPUT") return TEXT_INPUT_TYPES.includes(el.type);
+    return !!el.isContentEditable;
+  }
+
   document.addEventListener("focusin", (e) => {
-    const el = e.target;
-    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) {
-      if (!hostEl || !hostEl.contains(el)) {
-        lastFocusedElement = el;
-      }
-    }
+    if (e.target === hostEl) return;
+    const el = e.composedPath()[0]; // reaches fields inside the page's own shadow roots
+    if (isEditable(el)) lastFocusedElement = el;
   }, true);
 
   // ─── Background Connection ──────────────────────────────────────────────────
 
   let bgPort = null;
   
+  function failPending(message) {
+    Object.values(pendingCallbacks).forEach((p) => p.reject(new Error(message)));
+    pendingCallbacks = {};
+    loadPromise = null;
+    clearInterval(pingInterval);
+    pingInterval = null;
+  }
+
   function connectBackground() {
     if (bgPort) return;
-    console.log("VoiceBox: Connecting to background...");
     bgPort = chrome.runtime.connect({ name: "voicebox" });
     bgPort.onMessage.addListener(handleWorkerMessage);
-    bgPort.onDisconnect.addListener(() => { 
-      console.warn("VoiceBox: Background port disconnected.");
-      bgPort = null; 
+    bgPort.onDisconnect.addListener(() => {
+      bgPort = null;
+      failPending("Connection lost, try again");
+      if (state === State.READY || state === State.LOADING_MODEL) setState(State.IDLE);
     });
   }
 
@@ -79,128 +101,160 @@
       pendingCallbacks[id] = { resolve, reject };
       connectBackground();
       bgPort.postMessage({ id, type, payload });
+      pingInterval ??= setInterval(() => bgPort?.postMessage({ type: "PING" }), 20000);
     });
   }
 
-  function handleWorkerMessage(msg) {
-    const { id, type, payload } = msg;
-    console.log(`VoiceBox: Received [${type}]`, payload || "");
+  function settle(id, error, value) {
+    const pending = pendingCallbacks[id];
+    delete pendingCallbacks[id];
+    if (!Object.keys(pendingCallbacks).length) {
+      clearInterval(pingInterval);
+      pingInterval = null;
+    }
+    if (error) pending?.reject(error);
+    else pending?.resolve(value);
+  }
+
+  function handleWorkerMessage({ id, type, payload }) {
+    if (!pendingCallbacks[id]) return; // stale reply from a cancelled request
     switch (type) {
-      case "MODEL_LOADING_START": setState(State.LOADING_MODEL); break;
+      case "MODEL_LOADING_START":
+        modelLoadProgress = 0;
+        if (state === State.IDLE) setState(State.LOADING_MODEL);
+        break;
       case "MODEL_PROGRESS":
         modelLoadProgress = Math.round(payload.progress ?? 0);
         updateUI();
         break;
-      case "MODEL_LOADED":
-        console.log("VoiceBox: Model loaded successfully.");
-        setState(State.READY);
-        if (pendingCallbacks[id]) pendingCallbacks[id].resolve();
-        delete pendingCallbacks[id];
-        break;
-      case "TRANSCRIBE_START": setState(State.PROCESSING); break;
-      case "TRANSCRIBE_DONE":
-        console.log("VoiceBox: Transcription complete.");
-        if (pendingCallbacks[id]) pendingCallbacks[id].resolve(payload.text);
-        delete pendingCallbacks[id];
-        break;
-      case "ERROR":
-        console.error("VoiceBox: Worker error:", payload.message);
-        setError(payload.message);
-        if (pendingCallbacks[id]) pendingCallbacks[id].reject(new Error(payload.message));
-        delete pendingCallbacks[id];
-        break;
+      case "MODEL_LOADED": settle(id); break;
+      case "TRANSCRIBE_DONE": settle(id, null, payload.text); break;
+      case "ERROR": settle(id, new Error(payload.message)); break;
     }
   }
 
   // ─── Model ──────────────────────────────────────────────────────────────────
 
-  async function ensureModelLoaded() {
-    if ([State.READY, State.RECORDING, State.PROCESSING].includes(state)) return;
+  function ensureModelLoaded() {
+    if (state === State.READY) return Promise.resolve();
+    if (loadPromise) return loadPromise;
     setState(State.LOADING_MODEL);
-    try {
-      connectBackground();
-      await sendWorker("LOAD_MODEL", { modelName: Config.modelName });
-    } catch (e) {
-      setError("Model load failed: " + e.message);
-      throw e;
-    }
+    const promise = sendWorker("LOAD_MODEL", { modelName: Config.modelName }).then(
+      () => {
+        if (loadPromise !== promise) return;
+        loadPromise = null;
+        setState(State.READY);
+      },
+      (e) => {
+        if (loadPromise === promise) {
+          loadPromise = null;
+          setError("Model load failed: " + e.message);
+        }
+        throw e;
+      }
+    );
+    loadPromise = promise;
+    return promise;
   }
 
   // ─── Recording ──────────────────────────────────────────────────────────────
 
   async function startRecording() {
-    await ensureModelLoaded();
     if (state !== State.READY) return;
+    const mySession = ++session;
+    setState(State.STARTING); // blocks a second click while the mic prompt is open
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const newStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (mySession !== session) { // closed while we were waiting
+        newStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      stream = newStream;
       audioChunks = [];
-      mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
+      mediaRecorder = new MediaRecorder(stream);
       mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
-      mediaRecorder.start(100);
+      mediaRecorder.start();
+      maxLengthTimeout = setTimeout(stopRecording, 10 * 60 * 1000);
       setState(State.RECORDING);
     } catch (e) {
-      setError("Mic access denied: " + e.message);
+      releaseMic();
+      setError("Mic unavailable: " + e.message);
     }
   }
 
-  async function stopRecording() {
-    if (state !== State.RECORDING || !mediaRecorder) return;
-    return new Promise((resolve) => {
-      mediaRecorder.onstop = async () => {
-        const blob = new Blob(audioChunks, { type: "audio/webm" });
-        audioChunks = [];
-        stream?.getTracks().forEach((t) => t.stop());
-        stream = null;
-        try {
-          const float32 = await blobToFloat32(blob);
-          const sampleRate = 16000;
-          const text = await sendWorker("TRANSCRIBE", { audioData: float32, sampleRate });
-          if (text) { insertText(text); } else { setError("No speech detected."); }
-          setState(State.READY);
-        } catch (e) {
-          setError("Transcription failed: " + e.message);
-        }
-        resolve();
-      };
-      mediaRecorder.stop();
-    });
+  function releaseMic() {
+    clearTimeout(maxLengthTimeout);
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
   }
 
-  let sharedAudioContext = null;
+  // Stops the mic and throws the audio away.
+  function cancelRecording() {
+    session++;
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      mediaRecorder.onstop = null;
+      mediaRecorder.ondataavailable = null;
+      mediaRecorder.stop();
+    }
+    mediaRecorder = null;
+    audioChunks = [];
+    releaseMic();
+  }
+
+  function stopRecording() {
+    if (state !== State.RECORDING || !mediaRecorder) return;
+    const mySession = session;
+    const recorder = mediaRecorder;
+    setState(State.PROCESSING); // immediately, so a second click can't stop twice
+    recorder.onstop = async () => {
+      const blob = new Blob(audioChunks, { type: recorder.mimeType });
+      audioChunks = [];
+      releaseMic();
+      try {
+        const audio = encodeAudio(await blobToFloat32(blob));
+        if (mySession !== session) return;
+        const text = await sendWorker("TRANSCRIBE", { audio, modelName: Config.modelName });
+        if (mySession !== session) return;
+        setState(State.READY);
+        if (text) insertText(text);
+        else showToast("No speech detected.");
+      } catch (e) {
+        if (mySession === session) setError("Transcription failed: " + e.message);
+      }
+    };
+    recorder.stop();
+  }
 
   async function blobToFloat32(blob) {
-    if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
-       sharedAudioContext = new window.AudioContext({ sampleRate: 16000 });
-    }
-    const arrayBuffer = await blob.arrayBuffer();
-    const decoded = await sharedAudioContext.decodeAudioData(arrayBuffer);
-    if (decoded.numberOfChannels === 1) {
-      return decoded.getChannelData(0);
-    }
-    const length = decoded.length;
-    const mono = new Float32Array(length);
+    // An offline context resamples to 16 kHz without opening an audio device.
+    const context = new OfflineAudioContext(1, 1, 16000);
+    const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+    const mono = new Float32Array(decoded.length);
     for (let c = 0; c < decoded.numberOfChannels; c++) {
       const channel = decoded.getChannelData(c);
-      for (let i = 0; i < length; i++) mono[i] += channel[i];
+      for (let i = 0; i < mono.length; i++) mono[i] += channel[i] / decoded.numberOfChannels;
     }
-    for (let i = 0; i < length; i++) mono[i] /= decoded.numberOfChannels;
     return mono;
+  }
+
+  // Float32 -> base64 16-bit PCM. A typed array sent as-is becomes a huge JSON object.
+  function encodeAudio(samples) {
+    const pcm = Int16Array.from(samples, (v) => Math.max(-1, Math.min(1, v)) * 32767);
+    const bytes = new Uint8Array(pcm.buffer);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
   }
 
   // ─── Insertion ──────────────────────────────────────────────────────────────
 
   function insertText(text) {
-    // Show in UI history
-    if (shadow) {
-        const area = shadow.getElementById("transcription-area");
-        const txt = shadow.getElementById("transcription-text");
-        if (area && txt) {
-            const current = txt.innerText.replace(/"/g, "");
-            const combined = (current ? current + " " : "") + text;
-            txt.innerText = `"${combined}"`;
-            area.classList.add("active");
-        }
-    }
+    history.push(text);
+    renderHistory();
+    shadow?.getElementById("transcription-area")?.classList.add("active");
+    shadow?.getElementById("history-btn")?.classList.add("active");
 
     const el = getActiveEditableElement();
     if (el) {
@@ -213,38 +267,39 @@
     }
   }
 
-  function getActiveEditableElement() {
-    let el = document.activeElement;
-    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) {
-      if (!hostEl || !hostEl.contains(el)) return el;
-    }
-    return lastFocusedElement;
+  function renderHistory() {
+    const txt = shadow?.getElementById("transcription-text");
+    if (txt) txt.textContent = history.length ? `"${history.join(" ")}"` : "";
   }
 
+  function getActiveEditableElement() {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    if (el !== hostEl && isEditable(el)) return el;
+    if (el?.tagName === "INPUT" && el.type === "password") return null; // not some earlier field
+    return lastFocusedElement?.isConnected && isEditable(lastFocusedElement) ? lastFocusedElement : null;
+  }
+
+  // execCommand("insertText") keeps undo working and notifies React and rich-text editors.
   function insertIntoElement(el, text) {
-    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
-      const start = el.selectionStart ?? el.value.length;
-      const end = el.selectionEnd ?? el.value.length;
-      const before = el.value.slice(0, start);
-      const after = el.value.slice(end);
-      const sep = before && !before.endsWith(" ") ? " " : "";
-      const newValue = before + sep + text + " " + after;
-      el.value = newValue;
-      el.selectionStart = el.selectionEnd = before.length + sep.length + text.length + 1;
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-    } else if (el.isContentEditable) {
-      el.focus();
-      const sel = window.getSelection();
-      if (sel && sel.rangeCount > 0) {
-        const range = sel.getRangeAt(0);
-        range.deleteContents();
-        range.insertNode(document.createTextNode(text + " "));
-        range.collapse(false);
-      } else {
-        el.textContent += " " + text;
-      }
-      el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    el.focus();
+    if (el.isContentEditable) {
+      const { anchorNode, anchorOffset } = window.getSelection();
+      const before = anchorNode?.nodeType === Node.TEXT_NODE ? anchorNode.data[anchorOffset - 1] : "";
+      document.execCommand("insertText", false, (before && !/\s/.test(before) ? " " : "") + text + " ");
+      return;
     }
+    const start = el.selectionStart ?? el.value.length; // null for email/number inputs
+    const end = el.selectionEnd ?? el.value.length;
+    const sep = start > 0 && !/\s/.test(el.value[start - 1]) ? " " : "";
+    const insert = sep + text + " ";
+    if (document.execCommand("insertText", false, insert)) return;
+
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setValue = Object.getOwnPropertyDescriptor(proto, "value").set;
+    setValue.call(el, el.value.slice(0, start) + insert + el.value.slice(end));
+    if (el.selectionStart !== null) el.setSelectionRange(start + insert.length, start + insert.length);
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: insert }));
   }
 
   async function copyToClipboard(text) {
@@ -262,35 +317,28 @@
   async function toggleRecording(e) {
     if (e && e.button !== 0) return;
     if (!isVisible) { showToolbar(); return; }
-    
-    console.log(`VoiceBox: Toggle triggered in state [${state}]`);
-    
+
     if (state === State.IDLE || state === State.ERROR) {
-      if (state === State.ERROR) lastError = "";
-      try {
-        await ensureModelLoaded();
-      } catch (err) {
-        console.error("VoiceBox: Failed to load model on click", err);
-        return;
-      }
+      lastError = "";
+      const mySession = session;
+      try { await ensureModelLoaded(); } catch { return; }
+      if (mySession !== session) return;
     }
 
-    if (state === State.READY) {
-      await startRecording();
-    } else if (state === State.RECORDING) {
-      await stopRecording();
-    }
+    if (state === State.READY) await startRecording();
+    else if (state === State.RECORDING) stopRecording();
   }
 
-  function setState(s) { 
-    console.log(`VoiceBox: State ${state} -> ${s}`);
-    state = s; 
-    updateUI(); 
+  function setState(s) {
+    state = s;
+    if (s === State.RECORDING) startTimer();
+    else stopTimer();
+    updateUI();
   }
-  function setError(msg) { 
-    console.error("VoiceBox Error:", msg);
-    lastError = msg; 
-    setState(State.ERROR); 
+  function setError(msg) {
+    console.error("VoiceBox:", msg);
+    lastError = msg;
+    setState(State.ERROR);
   }
 
   // ─── Shadow DOM UI ──────────────────────────────────────────────────────────
@@ -307,7 +355,7 @@
       pointer-events: auto;
       display: none;
     `;
-    shadow = hostEl.attachShadow({ mode: "open" });
+    shadow = hostEl.attachShadow({ mode: "closed" }); // keeps the page from reading transcripts
 
     async function injectStyles() {
       try {
@@ -539,7 +587,7 @@
                             </label>
                         </div>
                         <div class="settings-row" style="border:none; margin-top: 12px; opacity: 0.4;">
-                            <span>Model: Whisper-Base (q8)</span>
+                            <span id="vb-model-label">${modelLabel()}</span>
                         </div>
                     </div>
                 </div>
@@ -577,6 +625,10 @@
         if (e) { e.preventDefault(); e.stopPropagation(); }
         toggleRecording(e); 
     };
+    // Keep focus in the page's text field when the mic is clicked.
+    for (const id of ["mic-btn", "mic-btn-min"]) {
+      shadow.getElementById(id).addEventListener("mousedown", (e) => e.preventDefault());
+    }
     shadow.getElementById("mic-btn").addEventListener("click", toggleRec);
     shadow.getElementById("mic-btn-min").addEventListener("click", toggleRec);
     shadow.getElementById("vb-close").addEventListener("click", hideToolbar);
@@ -594,8 +646,8 @@
 
     shadow.getElementById("clear-history-btn").addEventListener("click", (e) => {
         e.preventDefault();
-        const txt = shadow.getElementById("transcription-text");
-        txt.innerText = "";
+        history = [];
+        renderHistory();
         shadow.getElementById("transcription-area").classList.remove("active");
         shadow.getElementById("history-btn").classList.remove("active");
         showToast("History Cleared");
@@ -610,9 +662,9 @@
         Config.modelName = newModel;
         chrome.storage.local.set({ modelName: newModel });
         showToast(`Model set to ${newModel.split('/').pop().replace('.en', '')}`);
-        // If we are in READY state, we might want to reload it immediately on next click
-        // Or if we already have a transcriber, it will be swapped on next ensureModelLoaded
-        if (state === State.READY) {
+        shadow.getElementById("vb-model-label").textContent = modelLabel();
+        loadPromise = null;
+        if (state === State.READY || state === State.LOADING_MODEL) {
            setState(State.IDLE); // Force re-load on next record
         }
     });
@@ -624,6 +676,11 @@
     });
 
     makeDraggable(hostEl, shadow.getElementById("header"));
+  }
+
+  function modelLabel() {
+    const size = Config.modelName.split("whisper-")[1].replace(".en", "");
+    return `Model: Whisper-${size[0].toUpperCase()}${size.slice(1)} (q8)`;
   }
 
   function toggleSettings() {
@@ -653,7 +710,7 @@
     } else {
       panel.classList.remove("minimized");
       icon.innerText = "expand_content";
-      hostEl.style.transform = "translate(-50%, -50%)";
+      if (!hasBeenDragged) hostEl.style.transform = "translate(-50%, -50%)";
     }
   }
 
@@ -673,22 +730,22 @@
   }
 
   async function showToolbar() {
-    await loadConfig();
-    if (!hostEl) await buildUI();
     isVisible = true;
+    uiPromise ??= loadConfig().then(buildUI); // never build twice
+    await uiPromise;
+    if (!isVisible) return;
     hostEl.style.display = "block";
     updateUI();
     if (state === State.IDLE) ensureModelLoaded().catch(() => {});
   }
 
   function hideToolbar() {
-    if (state === State.RECORDING) stopRecording();
+    cancelRecording();
     isVisible = false;
     if (hostEl) hostEl.style.display = "none";
-    if (bgPort) {
-        bgPort.disconnect();
-        bgPort = null;
-    }
+    failPending("Closed");
+    bgPort?.disconnect();
+    bgPort = null;
     setState(State.IDLE);
   }
 
@@ -709,6 +766,7 @@
     micBtnMin.classList.remove("active");
     wave.classList.remove("is-listening");
     footerDot.classList.remove("active");
+    for (const icon of [micSym, micSymMin]) icon.classList.remove("animate-spin", "animate-pulse");
     micSym.innerText = "mic";
     if (micSymMin) micSymMin.innerText = "mic";
 
@@ -730,8 +788,6 @@
       case State.READY:
         statusText.innerText = "Model is loaded";
         footerLabel.innerText = "Ready";
-        micSym.classList.remove("animate-spin");
-        if (micSymMin) micSymMin.classList.remove("animate-spin");
         if (timer) timer.innerText = "00:00";
         break;
       case State.RECORDING:
@@ -741,7 +797,10 @@
         micBtn.classList.add("active");
         micBtnMin.classList.add("active");
         wave.classList.add("is-listening");
-        startTimer();
+        break;
+      case State.STARTING:
+        statusText.innerText = "Opening Mic";
+        footerLabel.innerText = "Starting";
         break;
       case State.PROCESSING:
         statusText.innerText = "Analyzing Clip";
@@ -752,7 +811,6 @@
           micSymMin.innerText = "hourglass_bottom";
           micSymMin.classList.add("animate-pulse");
         }
-        stopTimer();
         break;
       case State.ERROR:
         statusText.innerText = "System Fault";
@@ -760,7 +818,6 @@
         micSym.innerText = "error";
         if (micSymMin) micSymMin.innerText = "error";
         if (lastError) showToast(lastError);
-        stopTimer();
         break;
     }
   }
@@ -772,7 +829,8 @@
     if (!toast) return;
     toast.textContent = msg;
     toast.classList.add("show");
-    setTimeout(() => toast.classList.remove("show"), 2500);
+    clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => toast.classList.remove("show"), 2500);
   }
 
   // ─── Drag ───────────────────────────────────────────────────────────────────
@@ -782,7 +840,9 @@
     let offsetX, offsetY;
 
     handle.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || e.composedPath().some((n) => n.tagName === 'BUTTON')) return;
         isDragging = true;
+        hasBeenDragged = true;
         const rect = hostEl.getBoundingClientRect();
         offsetX = e.clientX - rect.left;
         offsetY = e.clientY - rect.top;
@@ -814,7 +874,7 @@
     if (msg.type !== "TOGGLE_VOICEBOX") return;
     if (!isVisible)                        showToolbar();
     else if (state === State.RECORDING)    stopRecording();
-    else if (state === State.READY)        startRecording();
+    else if ([State.READY, State.IDLE, State.ERROR].includes(state)) toggleRecording();
     else                                   hideToolbar();
   });
 
