@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "VoiceBox",
-  "version": "0.1.0",
-  "description": "Offline voice dictation powered by Whisper — floating toolbar for Chrome",
+  "version": "0.2.0",
+  "description": "Offline voice dictation powered by Whisper \u2014 floating toolbar for Chrome",
   "permissions": [
     "activeTab",
     "scripting",
@@ -19,8 +19,12 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ],
@@ -41,11 +45,15 @@
       "128": "icons/icon128.png"
     }
   },
-
   "web_accessible_resources": [
     {
-      "resources": ["output.css", "fonts.css"],
-      "matches": ["<all_urls>"]
+      "resources": [
+        "output.css",
+        "fonts.css"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
     }
   ],
   "icons": {
@@ -54,6 +62,7 @@
     "128": "icons/icon128.png"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src https://huggingface.co https://*.huggingface.co https://cdn.jsdelivr.net"
-  }
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co"
+  },
+  "minimum_chrome_version": "116"
 }
