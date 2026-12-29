@@ -16,7 +16,7 @@ VoiceBox is a state-of-the-art Chrome extension that brings the power of OpenAI'
 - ⚙️ **Advanced Settings** — Tune your experience with model selection (Tiny/Base/Small), clipboard fallback toggles, and shortcut configuration.
 - ⌨️ **Global Hotkey** — `Ctrl+Shift+V` (or `Cmd+Shift+V`) to summon the toolbar instantly.
 - ✍️ **Smart Insertion** — Seamlessly types into active inputs, textareas, or contenteditable fields with intelligent focus tracking.
-- 🌐 **Fully Offline** — Local model execution, local Tailwind styles, and bundled Base64 fonts. No external CDN calls.
+- 🌐 **Offline after first run** — Model files are downloaded once from Hugging Face; runtime, styles and fonts are bundled.
 
 ---
 
@@ -32,7 +32,8 @@ VoiceBox is built for the modern web, hardened against strict browser security e
 | `offscreen.js` | The heavy lifter; runs `@xenova/transformers` (Whisper) in an isolated context. |
 | `output.css` | Compiled Tailwind CSS bundle, injected into the Shadow DOM for perfect style isolation. |
 | `fonts.css` | Local Base64-encoded typography (Inter, Manrope, Material Symbols). |
-| `transformers.min.js` | Localized Whisper runtime to bypass script-loading restrictions. |
+| `transformers.min.js` | Transformers.js 2.17.2, bundled. |
+| `wasm/` | ONNX Runtime WebAssembly binaries, bundled. |
 
 ---
 
@@ -46,8 +47,8 @@ VoiceBox is built for the modern web, hardened against strict browser security e
 
 ### 2. First Run
 - Tap the extension icon or press `Ctrl+Shift+V`.
-- On the first load, the Whisper model (~75MB - 150MB) will be downloaded and cached in your browser's IndexedDB.
-- **Push to Talk**: Hold the microphone button to record, speak your mind, and let go to transcribe instantly. Or click once to toggle.
+- On the first load, the Whisper model (~75MB - 150MB) will be downloaded and cached by your browser (Cache API).
+- **Dictate**: Click the microphone button to start recording and click again to transcribe.
 
 ---
 
